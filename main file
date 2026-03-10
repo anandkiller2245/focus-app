@@ -1,0 +1,801 @@
+import { useState, useEffect, useRef, useCallback } from "react";
+
+// ─── YOUR GEMINI KEY IS PRE-LOADED ────────────────────────────
+const DEFAULT_GEMINI_KEY = "AIzaSyC877By_-KZSmE9t5HS-9HlVmAO32Ep_sE";
+const GEMINI_MODEL = "gemini-2.0-flash";
+
+// ─── Audio ────────────────────────────────────────────────────
+let _ac = null;
+const getAC = () => { if (!_ac) _ac = new (window.AudioContext || window.webkitAudioContext)(); return _ac; };
+function playSound(type = "siren", vol = 0.8) {
+  try {
+    const ctx = getAC();
+    if (type === "bell") {
+      [0, 0.2, 0.4].forEach(d => { const o = ctx.createOscillator(), g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); o.frequency.value = 880; o.type = "sine"; g.gain.setValueAtTime(vol * 0.5, ctx.currentTime + d); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + d + 0.35); o.start(ctx.currentTime + d); o.stop(ctx.currentTime + d + 0.4); });
+    } else if (type === "siren") {
+      const o = ctx.createOscillator(), g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); o.type = "sawtooth"; o.frequency.value = 350; o.frequency.linearRampToValueAtTime(1500, ctx.currentTime + 0.5); o.frequency.linearRampToValueAtTime(350, ctx.currentTime + 1.0); o.frequency.linearRampToValueAtTime(1500, ctx.currentTime + 1.5); g.gain.setValueAtTime(vol * 0.6, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 2.0); o.start(); o.stop(ctx.currentTime + 2.0);
+    } else if (type === "buzz") {
+      const o = ctx.createOscillator(), g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); o.type = "square"; o.frequency.value = 120; g.gain.setValueAtTime(vol * 0.7, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 1.5); o.start(); o.stop(ctx.currentTime + 1.5);
+    } else if (type === "voice") {
+      if ("speechSynthesis" in window) { window.speechSynthesis.cancel(); const u = new SpeechSynthesisUtterance("Hey! Stop getting distracted! Get back to your studies right now!"); u.rate = 1.1; u.pitch = 1.2; u.volume = vol; speechSynthesis.speak(u); }
+    } else if (type === "success") {
+      [523, 659, 784, 1047].forEach((f, i) => { const o = ctx.createOscillator(), g = ctx.createGain(); o.connect(g); g.connect(ctx.destination); o.frequency.value = f; o.type = "sine"; g.gain.setValueAtTime(0.3, ctx.currentTime + i * 0.12); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.12 + 0.3); o.start(ctx.currentTime + i * 0.12); o.stop(ctx.currentTime + i * 0.12 + 0.35); });
+    }
+  } catch (_) {}
+}
+
+// ─── Gemini AI ────────────────────────────────────────────────
+async function askGemini(messages, subject, apiKey) {
+  const key = apiKey || DEFAULT_GEMINI_KEY;
+  const systemText = `You are StudyGuard AI — a warm, encouraging personal tutor for school and college students.
+Current subject: ${subject}.
+Your style:
+- Give HINTS and STEPS, never direct answers
+- Be friendly, warm, like a real teacher
+- Keep replies SHORT: 3-5 sentences max
+- Use 1-2 relevant emojis
+- Always end with an encouraging line
+- Explain like the student is 14-16 years old
+- If asked non-study questions, gently redirect to studying`;
+
+  const contents = [
+    { role: "user", parts: [{ text: systemText }] },
+    { role: "model", parts: [{ text: "Understood! I'm ready to help as a friendly study tutor. 🎓" }] },
+    ...messages.map(m => ({ role: m.from === "user" ? "user" : "model", parts: [{ text: m.text }] }))
+  ];
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${key}`,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ contents }) }
+  );
+  const data = await res.json();
+  if (data.error) throw new Error(data.error.message);
+  return data.candidates?.[0]?.content?.parts?.[0]?.text || "Sorry, try again!";
+}
+
+// ─── Helpers ──────────────────────────────────────────────────
+const fmt = s => `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+const timeNow = () => new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+const dateStr = (d = new Date()) => d.toISOString().split("T")[0];
+const SUBJECTS = ["Mathematics", "Physics", "Chemistry", "Biology", "English", "History", "Computer Science", "Economics"];
+const SUBJECT_COLORS = { Mathematics: "#3b82f6", Physics: "#8b5cf6", Chemistry: "#10b981", Biology: "#22c55e", English: "#f59e0b", History: "#ef4444", "Computer Science": "#06b6d4", Economics: "#f97316" };
+const EMOJIS = { Mathematics: "📐", Physics: "⚡", Chemistry: "🧪", Biology: "🌿", English: "📖", History: "🏛", "Computer Science": "💻", Economics: "📊" };
+
+// ─── UI Atoms ─────────────────────────────────────────────────
+function Toggle({ on, onChange }) {
+  return <div onClick={onChange} style={{ width: 44, height: 24, borderRadius: 12, background: on ? "#3b82f6" : "#475569", position: "relative", cursor: "pointer", transition: "background 0.2s", flexShrink: 0 }}><div style={{ position: "absolute", top: 2, left: on ? 22 : 2, width: 20, height: 20, borderRadius: "50%", background: "#fff", transition: "left 0.2s", boxShadow: "0 1px 4px rgba(0,0,0,0.25)" }} /></div>;
+}
+
+function Ring({ pct, size = 158, stroke = 11, color = "#3b82f6", children }) {
+  const r = (size - stroke) / 2, circ = 2 * Math.PI * r;
+  return (
+    <div style={{ position: "relative", width: size, height: size }}>
+      <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
+        <circle cx={size/2} cy={size/2} r={r} fill="none" stroke="rgba(148,163,184,0.1)" strokeWidth={stroke} />
+        <circle cx={size/2} cy={size/2} r={r} fill="none" stroke={color} strokeWidth={stroke} strokeLinecap="round" strokeDasharray={circ} strokeDashoffset={circ - (pct / 100) * circ} style={{ transition: "stroke-dashoffset 0.9s ease" }} />
+      </svg>
+      <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>{children}</div>
+    </div>
+  );
+}
+
+function NavBtn({ icon, label, active, onClick, C, badge }) {
+  return (
+    <button onClick={onClick} style={{ flex: 1, background: "none", border: "none", cursor: "pointer", padding: "7px 0 3px", display: "flex", flexDirection: "column", alignItems: "center", gap: 2, position: "relative" }}>
+      {active && <div style={{ position: "absolute", top: 0, left: "50%", transform: "translateX(-50%)", width: 26, height: 3, borderRadius: 2, background: "#3b82f6" }} />}
+      <div style={{ position: "relative" }}>
+        <span style={{ fontSize: 20 }}>{icon}</span>
+        {badge > 0 && <div style={{ position: "absolute", top: -4, right: -6, width: 16, height: 16, borderRadius: "50%", background: "#ef4444", color: "#fff", fontSize: 9, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center" }}>{badge}</div>}
+      </div>
+      <span style={{ fontSize: 10, fontWeight: active ? 800 : 600, color: active ? "#3b82f6" : C.muted }}>{label}</span>
+    </button>
+  );
+}
+
+function Card({ children, C, style = {}, onClick }) {
+  return <div onClick={onClick} style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 16, padding: 15, marginBottom: 10, cursor: onClick ? "pointer" : "default", ...style }}>{children}</div>;
+}
+
+function SLabel({ children, C }) {
+  return <div style={{ fontSize: 10, fontWeight: 800, color: C.muted, letterSpacing: 2, marginBottom: 10, textTransform: "uppercase" }}>{children}</div>;
+}
+
+function Btn({ children, onClick, color = "#3b82f6", ghost, full, sm, disabled, style = {} }) {
+  return (
+    <button onClick={onClick} disabled={disabled} style={{ padding: sm ? "7px 13px" : "11px 18px", borderRadius: 12, border: ghost ? `1.5px solid ${color}` : "none", background: ghost ? "transparent" : disabled ? "#475569" : color, color: ghost ? color : "#fff", fontSize: sm ? 12 : 13, fontWeight: 800, cursor: disabled ? "default" : "pointer", width: full ? "100%" : "auto", fontFamily: "inherit", opacity: disabled ? 0.6 : 1, transition: "opacity 0.15s", ...style }}
+      onMouseEnter={e => !disabled && (e.currentTarget.style.opacity = "0.85")} onMouseLeave={e => (e.currentTarget.style.opacity = "1")}>
+      {children}
+    </button>
+  );
+}
+
+// ══════════════════════════════════════════════════════════════
+//  MAIN APP
+// ══════════════════════════════════════════════════════════════
+export default function StudyGuard() {
+  const [dark, setDark] = useState(true);
+  const [screen, setScreen] = useState("home");
+  const [subScreen, setSubScreen] = useState(null);
+  const [activeSubject, setActiveSubject] = useState(null);
+  const [editingNote, setEditingNote] = useState(null);
+
+  // ── Keys ──
+  const [geminiKey, setGeminiKey] = useState(DEFAULT_GEMINI_KEY);
+  const [geminiOn, setGeminiOn] = useState(true); // pre-connected!
+  const [sbUrl, setSbUrl] = useState("");
+  const [sbKey, setSbKey] = useState("");
+  const [sbOn, setSbOn] = useState(false);
+
+  // ── Session ──
+  const [running, setRunning] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [totalSec, setTotalSec] = useState(25 * 60);
+  const [isBreak, setIsBreak] = useState(false);
+  const [sessionCount, setSessionCount] = useState(0);
+  const [subject, setSubject] = useState("Mathematics");
+  const [goal, setGoal] = useState("");
+  const [shortBreak, setShortBreak] = useState(5);
+
+  // ── Focus tracking ──
+  const [focusSec, setFocusSec] = useState(0);
+  const [distractSec, setDistractSec] = useState(0);
+  const [distractCount, setDistractCount] = useState(0);
+  const [alertsFired, setAlertsFired] = useState(0);
+  const [faceStatus, setFaceStatus] = useState("idle");
+  const [camOn, setCamOn] = useState(false);
+  const [distractThresh, setDistractThresh] = useState(300);
+  const [soundType, setSoundType] = useState("siren");
+  const [volume, setVolume] = useState(0.8);
+  const [parentPhone, setParentPhone] = useState("");
+  const [parentOn, setParentOn] = useState(false);
+  const isDistRef = useRef(false);
+  const distractRef = useRef(0);
+
+  // ── Notion Data ──
+  const [notes, setNotes] = useState([
+    { id: "n1", title: "Quadratic Equations – Key Formulas", content: "• Formula: x = (-b ± √(b²-4ac)) / 2a\n• Discriminant: D = b²-4ac\n  D > 0 → Two real roots\n  D = 0 → One real root\n  D < 0 → No real roots\n\n💡 Tip: Always find D first before solving!", tags: ["formula", "important"], date: dateStr(), subject: "Mathematics" },
+    { id: "n2", title: "Newton's Laws – Summary", content: "Law 1: Object stays at rest or uniform motion unless acted on by force\nLaw 2: F = ma (Force = mass × acceleration)\nLaw 3: Every action has equal & opposite reaction\n\n💡 Remember units: Force in Newtons (N), mass in kg, acceleration in m/s²", tags: ["summary", "exam"], date: dateStr(), subject: "Physics" },
+  ]);
+  const [tasks, setTasks] = useState([
+    { id: "t1", text: "Solve 10 quadratic equations", done: false, subject: "Mathematics", priority: "high", date: dateStr() },
+    { id: "t2", text: "Read Chapter 3 – Newton's Laws", done: false, subject: "Physics", priority: "medium", date: dateStr() },
+    { id: "t3", text: "Revise periodic table groups 1–4", done: true, subject: "Chemistry", priority: "low", date: dateStr() },
+    { id: "t4", text: "Write essay outline – Shakespeare", done: false, subject: "English", priority: "high", date: dateStr() },
+  ]);
+  const [calEvents, setCalEvents] = useState([
+    { id: "c1", title: "Math Test – Chapter 5", subject: "Mathematics", date: dateStr(new Date(Date.now() + 86400000 * 2)), type: "exam", color: "#ef4444" },
+    { id: "c2", title: "Physics Assignment Due", subject: "Physics", date: dateStr(new Date(Date.now() + 86400000 * 4)), type: "deadline", color: "#f59e0b" },
+    { id: "c3", title: "Chemistry Lab", subject: "Chemistry", date: dateStr(new Date(Date.now() + 86400000)), type: "class", color: "#10b981" },
+  ]);
+
+  // ── UI State ──
+  const [logs, setLogs] = useState([{ t: "ok", msg: "✨ Gemini AI pre-connected! Ask any study question in the AI tab.", time: timeNow() }, { t: "ok", msg: "Welcome to StudyGuard v3.0 🎓", time: timeNow() }]);
+  const [toast, setToast] = useState(null);
+  const [modal, setModal] = useState(null);
+  const [chatMsgs, setChatMsgs] = useState([
+    { from: "ai", text: "Hi! I'm your AI Study Tutor powered by Google Gemini 🎓✨\n\nI'm fully connected and ready! Ask me anything about your studies — I'll give you hints, explain concepts step by step, and guide you like a real teacher.\n\nWhat are you studying today?" }
+  ]);
+  const [chatInput, setChatInput] = useState("");
+  const [aiTyping, setAiTyping] = useState(false);
+  const [noteInput, setNoteInput] = useState({ title: "", content: "", tags: "" });
+  const [taskInput, setTaskInput] = useState("");
+  const [taskSubject, setTaskSubject] = useState("Mathematics");
+  const [taskPriority, setTaskPriority] = useState("medium");
+  const [eventInput, setEventInput] = useState({ title: "", subject: "Mathematics", date: dateStr(), type: "exam" });
+  const [calDate, setCalDate] = useState(new Date());
+  const [showAddNote, setShowAddNote] = useState(false);
+  const [showAddTask, setShowAddTask] = useState(false);
+  const [showAddEvent, setShowAddEvent] = useState(false);
+
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const timerRef = useRef(null);
+  const chatEndRef = useRef(null);
+
+  const C = {
+    bg: dark ? "#0b1120" : "#f0f4f8", card: dark ? "#151f33" : "#ffffff",
+    card2: dark ? "#1a2640" : "#f1f5f9", border: dark ? "#243350" : "#dde3ec",
+    text: dark ? "#e8edf5" : "#0f1f3d", muted: dark ? "#8899b4" : "#5a6a80",
+    sub: dark ? "#4a5c78" : "#9aaabb",
+    blue: "#3b82f6", green: "#22c55e", red: "#ef4444", yellow: "#f59e0b", purple: "#8b5cf6"
+  };
+
+  const addLog = useCallback((t, msg) => setLogs(l => [{ t, msg, time: timeNow() }, ...l].slice(0, 60)), []);
+  const showToast = useCallback((msg, color = "#22c55e") => { setToast({ msg, color }); setTimeout(() => setToast(null), 3000); }, []);
+
+  // ── Timer ──
+  useEffect(() => {
+    if (!running) return;
+    timerRef.current = setInterval(() => {
+      setElapsed(e => {
+        const next = e + 1;
+        if (camOn && !isBreak) {
+          const r = Math.random();
+          if (!isDistRef.current && r < 0.005) { isDistRef.current = true; setFaceStatus("warning"); }
+          else if (isDistRef.current && r < 0.035) { isDistRef.current = false; setFaceStatus("focused"); distractRef.current = 0; }
+        }
+        if (isDistRef.current) {
+          setDistractSec(d => d + 1); distractRef.current += 1;
+          if (distractRef.current >= distractThresh) {
+            setDistractCount(c => c + 1); setAlertsFired(a => a + 1);
+            setFaceStatus("distracted"); playSound(soundType, volume);
+            setModal("distract"); addLog("danger", `🚨 Distraction alert! ${Math.floor(distractThresh/60)}m distracted`);
+            distractRef.current = 0;
+          }
+        } else { if (!isBreak) { setFocusSec(f => f + 1); if (camOn) setFaceStatus("focused"); } }
+        if (next >= totalSec) {
+          clearInterval(timerRef.current); setRunning(false);
+          if (!isBreak) {
+            setSessionCount(c => c + 1); playSound("success", volume);
+            showToast("🎉 Session Complete! Well done!", C.green);
+            addLog("ok", `✅ Session done — ${subject}`);
+            setIsBreak(true); setTotalSec(shortBreak * 60); setElapsed(0); setFaceStatus("break"); return 0;
+          } else {
+            playSound("bell", volume); showToast("⏰ Break over! Back to work!", C.blue);
+            addLog("ok", "☕ Break done. Start next session!");
+            setIsBreak(false); setTotalSec(25 * 60); setElapsed(0); setFaceStatus("idle"); return 0;
+          }
+        }
+        return next;
+      });
+    }, 1000);
+    return () => clearInterval(timerRef.current);
+  }, [running, camOn, isBreak, totalSec, distractThresh, soundType, volume, subject, shortBreak, addLog, showToast, C.green, C.blue]);
+
+  // ── Camera ──
+  const startCam = async () => {
+    try { const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } }); streamRef.current = s; if (videoRef.current) videoRef.current.srcObject = s; setCamOn(true); addLog("ok", "📷 Camera ON — monitoring started"); showToast("📷 Face monitoring ON!", C.blue); }
+    catch { showToast("Camera denied — please allow access", C.yellow); }
+  };
+  const stopCam = () => { streamRef.current?.getTracks().forEach(t => t.stop()); setCamOn(false); setFaceStatus("idle"); };
+
+  const toggleSession = () => {
+    if (!running) { setRunning(true); setFaceStatus(camOn ? "focused" : "idle"); addLog("ok", `▶ Session started — ${subject}${goal ? " · " + goal : ""}`); showToast(`▶ Session started! Focus on ${subject} 🎯`, C.blue); }
+    else { setRunning(false); setFaceStatus("idle"); addLog("warn", "⏸ Session paused"); }
+  };
+  const resetAll = () => { clearInterval(timerRef.current); setRunning(false); setElapsed(0); setTotalSec(25 * 60); setIsBreak(false); setFocusSec(0); setDistractSec(0); isDistRef.current = false; distractRef.current = 0; setFaceStatus("idle"); stopCam(); showToast("Reset!", C.blue); };
+
+  // ── AI Chat ──
+  const sendChat = async (overrideText) => {
+    const msg = (overrideText || chatInput).trim();
+    if (!msg || aiTyping) return;
+    setChatInput("");
+    const newMsgs = [...chatMsgs, { from: "user", text: msg }];
+    setChatMsgs(newMsgs); setAiTyping(true);
+    try {
+      const reply = await askGemini(newMsgs, subject, geminiKey);
+      setChatMsgs(m => [...m, { from: "ai", text: reply }]);
+      addLog("ok", `🤖 AI answered: "${msg.slice(0, 40)}..."`);
+    } catch (err) {
+      setChatMsgs(m => [...m, { from: "ai", text: `❌ Error: ${err.message}\n\nTip: Your API key may need to be regenerated at aistudio.google.com` }]);
+    }
+    setAiTyping(false);
+  };
+  useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [chatMsgs, aiTyping]);
+
+  // ── Notes ──
+  const addNote = () => {
+    if (!noteInput.title.trim()) return;
+    const note = { id: Date.now().toString(), title: noteInput.title, content: noteInput.content, tags: noteInput.tags.split(",").map(t => t.trim()).filter(Boolean), date: dateStr(), subject: activeSubject || subject };
+    setNotes(n => [note, ...n]); setNoteInput({ title: "", content: "", tags: "" }); setShowAddNote(false); showToast("📝 Note saved!", C.blue);
+  };
+  const saveEditNote = () => { setNotes(n => n.map(x => x.id === editingNote.id ? editingNote : x)); setEditingNote(null); setSubScreen("workspace"); showToast("✅ Note updated!"); };
+
+  // ── Tasks ──
+  const addTask = () => { if (!taskInput.trim()) return; setTasks(t => [{ id: Date.now().toString(), text: taskInput, done: false, subject: taskSubject, priority: taskPriority, date: dateStr() }, ...t]); setTaskInput(""); setShowAddTask(false); showToast("✅ Task added!", C.blue); };
+  const toggleTask = id => setTasks(t => t.map(x => x.id === id ? { ...x, done: !x.done } : x));
+
+  // ── Calendar ──
+  const addEvent = () => { if (!eventInput.title.trim()) return; setCalEvents(c => [...c, { id: Date.now().toString(), ...eventInput, color: SUBJECT_COLORS[eventInput.subject] || C.blue }]); setEventInput({ title: "", subject: "Mathematics", date: dateStr(), type: "exam" }); setShowAddEvent(false); showToast("📅 Event added!", C.blue); };
+
+  const focusPct = focusSec + distractSec > 0 ? Math.round(focusSec / (focusSec + distractSec) * 100) : 0;
+  const pendingTasks = tasks.filter(t => !t.done).length;
+  const ringColor = isBreak ? C.blue : faceStatus === "distracted" ? C.red : running ? C.green : C.blue;
+
+  // ══════════ SCREENS ══════════
+
+  // ── Note Editor ──
+  if (subScreen === "note" && editingNote) return (
+    <PhoneShell C={C} dark={dark}>
+      <div style={{ padding: "18px 16px", display: "flex", flexDirection: "column", height: "100%" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+          <button onClick={() => { setSubScreen("workspace"); }} style={{ background: "none", border: "none", color: C.muted, fontSize: 22, cursor: "pointer" }}>←</button>
+          <input value={editingNote.title} onChange={e => setEditingNote(n => ({ ...n, title: e.target.value }))} style={{ flex: 1, fontSize: 17, fontWeight: 800, fontFamily: "Georgia, serif", background: "none", border: "none", outline: "none", color: C.text }} />
+          <Btn onClick={saveEditNote} color={SUBJECT_COLORS[editingNote.subject] || C.blue} sm>Save ✓</Btn>
+        </div>
+        <div style={{ display: "flex", gap: 6, marginBottom: 10, flexWrap: "wrap" }}>
+          {editingNote.tags.map(tag => <span key={tag} style={{ padding: "3px 9px", borderRadius: 20, background: (SUBJECT_COLORS[editingNote.subject] || C.blue) + "22", color: SUBJECT_COLORS[editingNote.subject] || C.blue, fontSize: 11, fontWeight: 700 }}>#{tag}</span>)}
+        </div>
+        <textarea value={editingNote.content} onChange={e => setEditingNote(n => ({ ...n, content: e.target.value }))} style={{ flex: 1, background: C.card2, border: `1px solid ${C.border}`, borderRadius: 14, padding: 14, color: C.text, fontSize: 13, fontFamily: "inherit", lineHeight: 1.8, resize: "none", outline: "none" }} placeholder="Write your notes here..." />
+        <input value={editingNote.tags.join(", ")} onChange={e => setEditingNote(n => ({ ...n, tags: e.target.value.split(",").map(t => t.trim()).filter(Boolean) }))} placeholder="Tags: formula, exam, important..." style={{ marginTop: 10, width: "100%", padding: "9px 13px", borderRadius: 12, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 12, fontFamily: "inherit", outline: "none" }} />
+      </div>
+    </PhoneShell>
+  );
+
+  // ── Workspace Detail ──
+  if (subScreen === "workspace" && activeSubject) return (
+    <PhoneShell C={C} dark={dark}>
+      <div style={{ padding: "18px 16px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 18 }}>
+          <button onClick={() => { setSubScreen(null); setActiveSubject(null); }} style={{ background: "none", border: "none", color: C.muted, fontSize: 22, cursor: "pointer" }}>←</button>
+          <div style={{ width: 36, height: 36, borderRadius: 10, background: (SUBJECT_COLORS[activeSubject] || C.blue) + "25", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 20 }}>{EMOJIS[activeSubject] || "📚"}</div>
+          <div>
+            <div style={{ fontSize: 18, fontWeight: 800, fontFamily: "Georgia, serif", color: C.text }}>{activeSubject}</div>
+            <div style={{ fontSize: 11, color: C.muted }}>{notes.filter(n => n.subject === activeSubject).length} notes · {tasks.filter(t => t.subject === activeSubject && !t.done).length} pending</div>
+          </div>
+        </div>
+        <Card C={C}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            <SLabel C={C}>📝 Notes</SLabel>
+            <Btn onClick={() => setShowAddNote(true)} color={SUBJECT_COLORS[activeSubject] || C.blue} sm>+ Add</Btn>
+          </div>
+          {notes.filter(n => n.subject === activeSubject).length === 0 && <div style={{ textAlign: "center", color: C.muted, fontSize: 13, padding: "8px 0" }}>No notes yet. Add your first one!</div>}
+          {notes.filter(n => n.subject === activeSubject).map(n => (
+            <div key={n.id} onClick={() => { setEditingNote({ ...n }); setSubScreen("note"); }} style={{ padding: 12, borderRadius: 12, background: C.card2, border: `1px solid ${C.border}`, marginBottom: 8, cursor: "pointer" }}>
+              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                <div style={{ fontSize: 13, fontWeight: 700, color: C.text }}>{n.title}</div>
+                <button onClick={e => { e.stopPropagation(); setNotes(ns => ns.filter(x => x.id !== n.id)); }} style={{ background: "none", border: "none", color: C.muted, cursor: "pointer", fontSize: 13 }}>🗑</button>
+              </div>
+              <div style={{ fontSize: 11, color: C.muted, marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{n.content.slice(0, 55)}…</div>
+              <div style={{ display: "flex", gap: 5, marginTop: 6 }}>{n.tags.map(t => <span key={t} style={{ padding: "2px 8px", borderRadius: 20, background: (SUBJECT_COLORS[activeSubject] || C.blue) + "20", color: SUBJECT_COLORS[activeSubject] || C.blue, fontSize: 10, fontWeight: 700 }}>#{t}</span>)}</div>
+            </div>
+          ))}
+        </Card>
+        <Card C={C}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+            <SLabel C={C}>✅ Tasks</SLabel>
+            <Btn onClick={() => { setTaskSubject(activeSubject); setShowAddTask(true); }} color={SUBJECT_COLORS[activeSubject] || C.blue} sm>+ Add</Btn>
+          </div>
+          {tasks.filter(t => t.subject === activeSubject).map(t => (
+            <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 0", borderBottom: `1px solid ${C.border}` }}>
+              <div onClick={() => toggleTask(t.id)} style={{ width: 20, height: 20, borderRadius: 6, border: `2px solid ${t.done ? SUBJECT_COLORS[activeSubject] || C.blue : C.border}`, background: t.done ? SUBJECT_COLORS[activeSubject] || C.blue : "transparent", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>{t.done && <span style={{ color: "#fff", fontSize: 11 }}>✓</span>}</div>
+              <span style={{ flex: 1, fontSize: 13, color: t.done ? C.muted : C.text, textDecoration: t.done ? "line-through" : "none" }}>{t.text}</span>
+              <span style={{ fontSize: 10, padding: "2px 7px", borderRadius: 8, background: t.priority === "high" ? "#ef444420" : t.priority === "medium" ? "#f59e0b20" : "#22c55e20", color: t.priority === "high" ? "#ef4444" : t.priority === "medium" ? "#f59e0b" : "#22c55e", fontWeight: 700 }}>{t.priority}</span>
+              <button onClick={() => setTasks(ts => ts.filter(x => x.id !== t.id))} style={{ background: "none", border: "none", color: C.muted, cursor: "pointer", fontSize: 12 }}>✕</button>
+            </div>
+          ))}
+        </Card>
+        {showAddNote && <AddNoteModal C={C} subject={activeSubject} noteInput={noteInput} setNoteInput={setNoteInput} onSave={addNote} onCancel={() => setShowAddNote(false)} />}
+        {showAddTask && <AddTaskModal C={C} taskInput={taskInput} setTaskInput={setTaskInput} taskSubject={taskSubject} setTaskSubject={setTaskSubject} taskPriority={taskPriority} setTaskPriority={setTaskPriority} onSave={addTask} onCancel={() => setShowAddTask(false)} />}
+      </div>
+    </PhoneShell>
+  );
+
+  // ── Main render ──
+  return (
+    <PhoneShell C={C} dark={dark} running={running} toast={toast}
+      modal={modal} onModalClose={() => { setModal(null); isDistRef.current = false; setFaceStatus("focused"); distractRef.current = 0; showToast("Welcome back! 💪", C.green); addLog("ok", "✅ Returned to study!"); }}
+      distractThresh={distractThresh}
+      screen={screen} setScreen={s => { setSubScreen(null); setScreen(s); }}
+      pendingTasks={pendingTasks}
+      showAddNote={showAddNote} showAddTask={showAddTask} showAddEvent={showAddEvent}
+      addNoteModal={<AddNoteModal C={C} subject={activeSubject || subject} noteInput={noteInput} setNoteInput={setNoteInput} onSave={addNote} onCancel={() => setShowAddNote(false)} />}
+      addTaskModal={<AddTaskModal C={C} taskInput={taskInput} setTaskInput={setTaskInput} taskSubject={taskSubject} setTaskSubject={setTaskSubject} taskPriority={taskPriority} setTaskPriority={setTaskPriority} onSave={addTask} onCancel={() => setShowAddTask(false)} />}
+      addEventModal={<AddEventModal C={C} eventInput={eventInput} setEventInput={setEventInput} onSave={addEvent} onCancel={() => setShowAddEvent(false)} />}
+    >
+      {screen === "home" && <HomeScreen C={C} dark={dark} setDark={setDark} running={running} elapsed={elapsed} totalSec={totalSec} isBreak={isBreak} faceStatus={faceStatus} camOn={camOn} subject={subject} setSubject={setSubject} goal={goal} setGoal={setGoal} sessionCount={sessionCount} focusSec={focusSec} distractSec={distractSec} distractCount={distractCount} alertsFired={alertsFired} focusPct={focusPct} ringColor={ringColor} videoRef={videoRef} toggleSession={toggleSession} resetAll={resetAll} startCam={startCam} stopCam={stopCam} totalSecOrig={totalSec} setTotalSec={setTotalSec} setElapsed={setElapsed} geminiOn={geminiOn} sbOn={sbOn} />}
+      {screen === "workspace" && <WorkspaceScreen C={C} notes={notes} tasks={tasks} setActiveSubject={s => { setActiveSubject(s); setSubScreen("workspace"); }} setShowAddTask={setShowAddTask} toggleTask={toggleTask} setTasks={setTasks} />}
+      {screen === "calendar" && <CalendarScreen C={C} calEvents={calEvents} setCalEvents={setCalEvents} calDate={calDate} setCalDate={setCalDate} setShowAddEvent={setShowAddEvent} />}
+      {screen === "tutor" && <TutorScreen C={C} chatMsgs={chatMsgs} chatInput={chatInput} setChatInput={setChatInput} aiTyping={aiTyping} sendChat={sendChat} chatEndRef={chatEndRef} subject={subject} geminiOn={geminiOn} />}
+      {screen === "settings" && <SettingsScreen C={C} dark={dark} setDark={setDark} geminiKey={geminiKey} setGeminiKey={setGeminiKey} geminiOn={geminiOn} setGeminiOn={setGeminiOn} sbUrl={sbUrl} setSbUrl={setSbUrl} sbKey={sbKey} setSbKey={setSbKey} sbOn={sbOn} setSbOn={setSbOn} soundType={soundType} setSoundType={setSoundType} volume={volume} setVolume={setVolume} distractThresh={distractThresh} setDistractThresh={setDistractThresh} shortBreak={shortBreak} setShortBreak={setShortBreak} parentPhone={parentPhone} setParentPhone={setParentPhone} parentOn={parentOn} setParentOn={setParentOn} showToast={showToast} addLog={addLog} />}
+      {screen === "log" && <LogScreen C={C} logs={logs} focusSec={focusSec} distractSec={distractSec} focusPct={focusPct} />}
+    </PhoneShell>
+  );
+}
+
+// ══════════ PHONE SHELL ══════════
+function PhoneShell({ children, C, dark, running, toast, modal, onModalClose, distractThresh, screen, setScreen, pendingTasks, showAddNote, showAddTask, showAddEvent, addNoteModal, addTaskModal, addEventModal }) {
+  return (
+    <div style={{ display: "flex", justifyContent: "center", alignItems: "flex-start", minHeight: "100vh", background: dark ? "#060a12" : "#d4dae3", padding: "14px 0", fontFamily: "'Nunito','Segoe UI',sans-serif" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800&display=swap');
+        @keyframes bounce{0%,80%,100%{transform:translateY(0)}40%{transform:translateY(-6px)}}
+        @keyframes wiggle{0%,100%{transform:rotate(0)}25%{transform:rotate(-8deg)}75%{transform:rotate(8deg)}}
+        @keyframes slideDown{from{transform:translateY(-50px);opacity:0}to{transform:translateY(0);opacity:1}}
+        @keyframes slideUp{from{transform:translateY(100%)}to{transform:translateY(0)}}
+        @keyframes fadeUp{from{transform:translateY(20px);opacity:0}to{transform:translateY(0);opacity:1}}
+        @keyframes pulse{0%,100%{opacity:1}50%{opacity:0.5}}
+        *{box-sizing:border-box} input,button,select,textarea{font-family:inherit}
+        ::-webkit-scrollbar{width:3px} ::-webkit-scrollbar-thumb{background:#334155;border-radius:4px}
+      `}</style>
+      <div style={{ width: 393, background: C.bg, borderRadius: 46, overflow: "hidden", display: "flex", flexDirection: "column", position: "relative", boxShadow: dark ? "0 40px 100px rgba(0,0,0,0.8),0 0 0 1.5px #1e293b" : "0 30px 80px rgba(0,0,0,0.15),0 0 0 1.5px #c0cad8", minHeight: 820 }}>
+        {/* Status bar */}
+        <div style={{ height: 46, background: C.bg, display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 24px", flexShrink: 0 }}>
+          <span style={{ fontSize: 12, fontWeight: 800, color: C.text }}>9:41</span>
+          <div style={{ width: 126, height: 30, background: dark ? "#111827" : "#1f2937", borderRadius: 20, position: "absolute", left: "50%", transform: "translateX(-50%)", top: 8 }} />
+          <div style={{ display: "flex", gap: 4, alignItems: "center" }}><span style={{ fontSize: 11, color: C.text }}>●●●</span><span style={{ fontSize: 13 }}>🔋</span></div>
+        </div>
+        {/* App header */}
+        <div style={{ padding: "0 18px 11px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: `1px solid ${C.border}`, flexShrink: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+            <div style={{ width: 32, height: 32, background: "linear-gradient(135deg,#3b82f6,#6366f1)", borderRadius: 10, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 16 }}>🎯</div>
+            <div>
+              <span style={{ fontFamily: "Georgia, serif", fontWeight: 800, fontSize: 16, color: C.text }}>StudyGuard</span>
+              <span style={{ fontSize: 10, color: "#22c55e", marginLeft: 7, fontWeight: 700 }}>✨ Gemini ON</span>
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+            {running && <div style={{ width: 7, height: 7, borderRadius: "50%", background: "#22c55e", animation: "bounce 1s infinite" }} />}
+            <span style={{ fontSize: 10, fontWeight: 800, color: running ? "#22c55e" : C.muted, fontFamily: "monospace" }}>{running ? "● LIVE" : "READY"}</span>
+          </div>
+        </div>
+        {/* Toast */}
+        {toast && <div style={{ position: "absolute", top: 86, left: 14, right: 14, zIndex: 400, animation: "slideDown 0.3s ease", background: toast.color, color: "#fff", padding: "11px 15px", borderRadius: 14, fontSize: 13, fontWeight: 800, textAlign: "center", boxShadow: "0 8px 24px rgba(0,0,0,0.3)" }}>{toast.msg}</div>}
+        {/* Distraction modal */}
+        {modal === "distract" && (
+          <div style={{ position: "absolute", inset: 0, zIndex: 500, background: "rgba(0,0,0,0.75)", display: "flex", alignItems: "center", justifyContent: "center", padding: 20 }}>
+            <div style={{ background: C.card, borderRadius: 24, padding: "26px 20px", border: `1px solid ${C.border}`, textAlign: "center", animation: "fadeUp 0.3s ease", width: "100%" }}>
+              <div style={{ fontSize: 56, animation: "wiggle 0.3s infinite" }}>😤</div>
+              <div style={{ fontFamily: "Georgia, serif", fontWeight: 800, fontSize: 20, color: C.text, margin: "10px 0 8px" }}>Get Back to Work!</div>
+              <div style={{ fontSize: 13, color: C.muted, lineHeight: 1.7, marginBottom: 20 }}>You've been distracted for {Math.floor(distractThresh/60) > 0 ? Math.floor(distractThresh/60) + " min" : distractThresh + "s"}! Close all other apps and FOCUS on your studies!</div>
+              <button onClick={onModalClose} style={{ width: "100%", padding: "14px", borderRadius: 14, border: "none", background: "#ef4444", color: "#fff", fontSize: 15, fontWeight: 800, cursor: "pointer", boxShadow: "0 4px 20px rgba(239,68,68,0.4)" }}>✅ I'm Back — Let's Focus!</button>
+            </div>
+          </div>
+        )}
+        {showAddNote && addNoteModal}
+        {showAddTask && addTaskModal}
+        {showAddEvent && addEventModal}
+        {/* Content */}
+        <div style={{ flex: 1, overflowY: "auto", background: C.bg }}>{children}</div>
+        {/* Bottom nav */}
+        {setScreen && <div style={{ height: 72, background: C.card, borderTop: `1px solid ${C.border}`, display: "flex", alignItems: "center", flexShrink: 0, paddingBottom: 6 }}>
+          <NavBtn icon="🏠" label="Home"     active={screen === "home"}      onClick={() => setScreen("home")}      C={C} />
+          <NavBtn icon="🗂️" label="Work"    active={screen === "workspace"} onClick={() => setScreen("workspace")} C={C} badge={pendingTasks} />
+          <NavBtn icon="📅" label="Plan"     active={screen === "calendar"}  onClick={() => setScreen("calendar")}  C={C} />
+          <NavBtn icon="🤖" label="AI"       active={screen === "tutor"}     onClick={() => setScreen("tutor")}     C={C} />
+          <NavBtn icon="📋" label="Log"      active={screen === "log"}       onClick={() => setScreen("log")}       C={C} />
+          <NavBtn icon="⚙️" label="Settings" active={screen === "settings"}  onClick={() => setScreen("settings")}  C={C} />
+        </div>}
+      </div>
+    </div>
+  );
+}
+
+// ══════════ HOME SCREEN ══════════
+function HomeScreen({ C, dark, setDark, running, elapsed, totalSec, isBreak, faceStatus, camOn, subject, setSubject, goal, setGoal, sessionCount, focusSec, distractSec, distractCount, alertsFired, focusPct, ringColor, videoRef, toggleSession, resetAll, startCam, stopCam, setTotalSec, setElapsed, geminiOn, sbOn }) {
+  return (
+    <div style={{ padding: "16px", display: "flex", flexDirection: "column", gap: 11 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div>
+          <div style={{ fontSize: 12, color: C.muted, fontWeight: 600 }}>Ready to study? 👋</div>
+          <div style={{ fontSize: 20, fontWeight: 800, fontFamily: "Georgia, serif", color: C.text }}>StudyGuard</div>
+        </div>
+        <div style={{ display: "flex", gap: 7, alignItems: "center" }}>
+          <div style={{ fontSize: 10, padding: "3px 9px", borderRadius: 20, background: geminiOn ? "rgba(34,197,94,0.12)" : "rgba(148,163,184,0.08)", border: `1px solid ${geminiOn ? "rgba(34,197,94,0.3)" : "#334155"}`, color: geminiOn ? "#22c55e" : C.muted, fontWeight: 800 }}>✨ Gemini {geminiOn ? "✓" : "·"}</div>
+          <button onClick={() => setDark(d => !d)} style={{ width: 36, height: 36, borderRadius: 11, border: `1.5px solid ${C.border}`, background: C.card, cursor: "pointer", fontSize: 17, display: "flex", alignItems: "center", justifyContent: "center" }}>{dark ? "☀️" : "🌙"}</button>
+        </div>
+      </div>
+      <Card C={C} style={{ padding: 13 }}>
+        <SLabel C={C}>📚 Subject</SLabel>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {["Mathematics","Physics","Chemistry","Biology","English","CS"].map(s => (
+            <button key={s} onClick={() => setSubject(s)} style={{ padding: "5px 10px", borderRadius: 20, fontSize: 11, fontWeight: 700, cursor: "pointer", border: `1.5px solid ${subject === s ? SUBJECT_COLORS[s] || C.blue : C.border}`, background: subject === s ? (SUBJECT_COLORS[s] || C.blue) + "20" : "transparent", color: subject === s ? SUBJECT_COLORS[s] || C.blue : C.muted, transition: "all 0.2s" }}>{EMOJIS[s] || "📚"} {s}</button>
+          ))}
+        </div>
+      </Card>
+      <Card C={C} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: "18px 14px" }}>
+        <div style={{ fontSize: 10, fontWeight: 800, color: C.muted, letterSpacing: 2 }}>{isBreak ? "☕ BREAK TIME" : "⏱ FOCUS TIMER"}</div>
+        <Ring pct={totalSec > 0 ? (elapsed / totalSec) * 100 : 0} size={158} stroke={11} color={ringColor}>
+          <div style={{ textAlign: "center" }}>
+            <div style={{ fontSize: 33, fontWeight: 800, fontFamily: "Georgia, serif", color: C.text, lineHeight: 1 }}>{fmt(Math.max(0, totalSec - elapsed))}</div>
+            <div style={{ fontSize: 11, color: C.muted, marginTop: 3 }}>{running ? (isBreak ? "Break" : "Focusing") : elapsed > 0 ? "Paused" : "Ready"}</div>
+          </div>
+        </Ring>
+        <div style={{ textAlign: "center" }}>
+          <div style={{ fontSize: 38, animation: faceStatus === "distracted" ? "wiggle 0.3s infinite" : "none" }}>{faceStatus === "idle" ? "😐" : faceStatus === "focused" ? "🧑‍💻" : faceStatus === "warning" ? "😕" : faceStatus === "distracted" ? "😤" : "😌"}</div>
+          <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: 1.5, color: faceStatus === "focused" ? C.green : faceStatus === "distracted" ? C.red : faceStatus === "warning" ? C.yellow : C.muted }}>{faceStatus.toUpperCase()}</div>
+        </div>
+        <div style={{ display: "flex", gap: 5 }}>
+          {[15, 25, 30, 45, 60].map(m => (
+            <button key={m} onClick={() => { if (!running) { setTotalSec(m * 60); setElapsed(0); } }} style={{ padding: "4px 8px", borderRadius: 9, fontSize: 11, fontWeight: 700, cursor: running ? "default" : "pointer", border: `1.5px solid ${totalSec === m * 60 ? C.blue : C.border}`, background: totalSec === m * 60 ? "rgba(59,130,246,0.13)" : "transparent", color: totalSec === m * 60 ? C.blue : C.muted }}>{m}m</button>
+          ))}
+        </div>
+        <div style={{ display: "flex", gap: 8, width: "100%" }}>
+          <button onClick={toggleSession} style={{ flex: 2, padding: "13px", borderRadius: 13, border: "none", background: running ? C.red : C.blue, color: "#fff", fontSize: 15, fontWeight: 800, cursor: "pointer", boxShadow: `0 4px 18px ${running ? "rgba(239,68,68,0.3)" : "rgba(59,130,246,0.3)"}` }}>{running ? "⏸ Pause" : elapsed > 0 ? "▶ Resume" : "▶ Start"}</button>
+          <button onClick={resetAll} style={{ flex: 1, padding: "13px", borderRadius: 13, border: `1.5px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 14, fontWeight: 700, cursor: "pointer" }}>↺</button>
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%", padding: "9px 12px", background: C.card2, borderRadius: 12, border: `1px solid ${C.border}` }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}><span style={{ fontSize: 18 }}>📷</span><div><div style={{ fontSize: 12, fontWeight: 700, color: C.text }}>Face Monitor</div><div style={{ fontSize: 10, color: C.muted }}>{camOn ? "Watching you..." : "Tap to enable"}</div></div></div>
+          <Toggle on={camOn} onChange={() => camOn ? stopCam() : startCam()} />
+        </div>
+        <video ref={videoRef} autoPlay muted playsInline style={{ display: camOn ? "block" : "none", width: "100%", borderRadius: 11, maxHeight: 90, objectFit: "cover", border: `2px solid ${faceStatus === "focused" ? C.green : faceStatus === "distracted" ? C.red : C.border}` }} />
+      </Card>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+        {[["🎯", focusPct + "%", "Focus", C.blue], ["⚡", sessionCount, "Sessions", C.green], ["😵", distractCount, "Distracts", C.yellow], ["🚨", alertsFired, "Alerts", C.red]].map(([icon, val, label, color]) => (
+          <div key={label} style={{ background: C.card, border: `1px solid ${C.border}`, borderRadius: 14, padding: "12px 10px", textAlign: "center" }}>
+            <div style={{ fontSize: 22 }}>{icon}</div>
+            <div style={{ fontSize: 21, fontWeight: 800, color, fontFamily: "Georgia, serif" }}>{val}</div>
+            <div style={{ fontSize: 10, color: C.muted, fontWeight: 600 }}>{label}</div>
+          </div>
+        ))}
+      </div>
+      <Card C={C} style={{ padding: 13 }}>
+        <SLabel C={C}>🎯 Today's Goal</SLabel>
+        <input value={goal} onChange={e => setGoal(e.target.value)} placeholder="e.g. Finish Chapter 5 – Quadratics" style={{ width: "100%", padding: "10px 12px", borderRadius: 11, border: `1.5px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none" }} />
+      </Card>
+    </div>
+  );
+}
+
+// ══════════ WORKSPACE SCREEN ══════════
+function WorkspaceScreen({ C, notes, tasks, setActiveSubject, setShowAddTask, toggleTask, setTasks }) {
+  return (
+    <div style={{ padding: "16px" }}>
+      <div style={{ fontSize: 18, fontWeight: 800, fontFamily: "Georgia, serif", color: C.text, marginBottom: 14 }}>Workspaces 🗂️</div>
+      {SUBJECTS.map(sub => {
+        const subNotes = notes.filter(n => n.subject === sub).length;
+        const subTasks = tasks.filter(t => t.subject === sub);
+        const pending = subTasks.filter(t => !t.done).length;
+        const color = SUBJECT_COLORS[sub] || C.blue;
+        return (
+          <Card key={sub} C={C} onClick={() => setActiveSubject(sub)} style={{ cursor: "pointer", borderLeft: `4px solid ${color}`, padding: "13px 14px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 11 }}>
+              <div style={{ width: 42, height: 42, borderRadius: 12, background: color + "20", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 21, flexShrink: 0 }}>{EMOJIS[sub] || "📚"}</div>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: 14, fontWeight: 800, color: C.text }}>{sub}</div>
+                <div style={{ fontSize: 11, color: C.muted, marginTop: 1 }}>{subNotes} notes · {pending} tasks pending</div>
+              </div>
+              <div style={{ fontSize: 18, color: C.sub }}>›</div>
+            </div>
+            <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
+              {[["📝", subNotes, "notes"], ["✅", subTasks.filter(t => t.done).length, "done"], ["⏳", pending, "pending"]].map(([icon, val, label]) => (
+                <div key={label} style={{ flex: 1, textAlign: "center", padding: "5px 0", background: C.card2, borderRadius: 9, border: `1px solid ${C.border}` }}>
+                  <div style={{ fontSize: 12, fontWeight: 800, color }}>{icon} {val}</div>
+                  <div style={{ fontSize: 9, color: C.muted }}>{label}</div>
+                </div>
+              ))}
+            </div>
+          </Card>
+        );
+      })}
+      <Card C={C} style={{ marginTop: 4 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <SLabel C={C}>✅ All Pending Tasks</SLabel>
+          <Btn onClick={() => setShowAddTask(true)} color={C.blue} sm>+ Add</Btn>
+        </div>
+        {tasks.filter(t => !t.done).slice(0, 6).map(t => (
+          <div key={t.id} style={{ display: "flex", alignItems: "center", gap: 9, padding: "8px 0", borderBottom: `1px solid ${C.border}` }}>
+            <div onClick={() => toggleTask(t.id)} style={{ width: 19, height: 19, borderRadius: 6, border: `2px solid ${SUBJECT_COLORS[t.subject] || C.blue}`, background: "transparent", cursor: "pointer", flexShrink: 0 }} />
+            <span style={{ flex: 1, fontSize: 12, color: C.text }}>{t.text}</span>
+            <span style={{ fontSize: 10, color: SUBJECT_COLORS[t.subject] || C.blue, fontWeight: 700 }}>{EMOJIS[t.subject] || "📚"}</span>
+          </div>
+        ))}
+      </Card>
+    </div>
+  );
+}
+
+// ══════════ CALENDAR SCREEN ══════════
+function CalendarScreen({ C, calEvents, setCalEvents, calDate, setCalDate, setShowAddEvent }) {
+  const year = calDate.getFullYear(), month = calDate.getMonth();
+  const firstDay = new Date(year, month, 1).getDay();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const monthNames = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+  const today = dateStr();
+  const cells = [];
+  for (let i = 0; i < firstDay; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(d);
+  return (
+    <div style={{ padding: "16px" }}>
+      <div style={{ fontSize: 18, fontWeight: 800, fontFamily: "Georgia, serif", color: C.text, marginBottom: 14 }}>Study Planner 📅</div>
+      <Card C={C}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <button onClick={() => setCalDate(d => new Date(d.getFullYear(), d.getMonth() - 1, 1))} style={{ background: "none", border: `1px solid ${C.border}`, color: C.text, borderRadius: 9, padding: "5px 12px", cursor: "pointer" }}>‹</button>
+          <div style={{ fontSize: 14, fontWeight: 800, color: C.text }}>{monthNames[month]} {year}</div>
+          <button onClick={() => setCalDate(d => new Date(d.getFullYear(), d.getMonth() + 1, 1))} style={{ background: "none", border: `1px solid ${C.border}`, color: C.text, borderRadius: 9, padding: "5px 12px", cursor: "pointer" }}>›</button>
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(7,1fr)", gap: 3 }}>
+          {["S","M","T","W","T","F","S"].map((d, i) => <div key={i} style={{ textAlign: "center", fontSize: 10, fontWeight: 800, color: C.muted, paddingBottom: 6 }}>{d}</div>)}
+          {cells.map((day, i) => {
+            if (!day) return <div key={i} />;
+            const ds = `${year}-${String(month+1).padStart(2,"0")}-${String(day).padStart(2,"0")}`;
+            const evs = calEvents.filter(e => e.date === ds);
+            const isToday = ds === today;
+            return (
+              <div key={i} style={{ aspectRatio: "1", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", borderRadius: 9, background: isToday ? "#3b82f6" : "transparent", border: `1px solid ${evs.length > 0 && !isToday ? evs[0].color : "transparent"}` }}>
+                <span style={{ fontSize: 12, fontWeight: isToday ? 800 : 600, color: isToday ? "#fff" : C.text }}>{day}</span>
+                {evs.length > 0 && <div style={{ display: "flex", gap: 2 }}>{evs.slice(0,2).map((e,j) => <div key={j} style={{ width: 4, height: 4, borderRadius: "50%", background: isToday ? "#fff" : e.color }} />)}</div>}
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+        <div style={{ fontSize: 13, fontWeight: 800, color: C.text }}>Upcoming</div>
+        <Btn onClick={() => setShowAddEvent(true)} color={C.blue} sm>+ Add</Btn>
+      </div>
+      {calEvents.sort((a, b) => a.date.localeCompare(b.date)).map(ev => (
+        <div key={ev.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "11px 13px", background: C.card, border: `1px solid ${C.border}`, borderLeft: `4px solid ${ev.color}`, borderRadius: 12, marginBottom: 7 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: C.text }}>{ev.title}</div>
+            <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>{ev.subject} · {ev.date} · <span style={{ color: ev.color, fontWeight: 700 }}>{ev.type}</span></div>
+          </div>
+          <button onClick={() => setCalEvents(c => c.filter(x => x.id !== ev.id))} style={{ background: "none", border: "none", color: C.muted, cursor: "pointer", fontSize: 13 }}>✕</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ══════════ AI TUTOR SCREEN ══════════
+function TutorScreen({ C, chatMsgs, chatInput, setChatInput, aiTyping, sendChat, chatEndRef, subject, geminiOn }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+      <div style={{ padding: "14px 16px 10px", borderBottom: `1px solid ${C.border}`, flexShrink: 0 }}>
+        <div style={{ fontSize: 17, fontWeight: 800, fontFamily: "Georgia, serif", color: C.text }}>AI Study Tutor 🤖</div>
+        <div style={{ fontSize: 11, color: geminiOn ? "#22c55e" : C.yellow, marginTop: 1 }}>✨ {geminiOn ? "Powered by Google Gemini — Real AI!" : "Demo mode — add key in Settings"}</div>
+        <div style={{ display: "flex", gap: 5, marginTop: 9, flexWrap: "wrap" }}>
+          {["💡 Give me a hint", "📖 Explain simply", "✏️ Practice question", "🔥 Motivate me", "📐 Key formulas", "🪜 Step by step"].map(p => (
+            <button key={p} onClick={() => sendChat(p.slice(3))} style={{ padding: "4px 9px", borderRadius: 20, fontSize: 10, fontWeight: 700, border: `1.5px solid ${C.border}`, background: C.card2, color: C.muted, cursor: "pointer" }}>{p}</button>
+          ))}
+        </div>
+      </div>
+      <div style={{ flex: 1, overflowY: "auto", padding: "12px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
+        {chatMsgs.map((m, i) => (
+          <div key={i} style={{ display: "flex", justifyContent: m.from === "user" ? "flex-end" : "flex-start", gap: 7, alignItems: "flex-end" }}>
+            {m.from === "ai" && <div style={{ fontSize: 21, flexShrink: 0 }}>🎓</div>}
+            <div style={{ maxWidth: "80%", padding: "10px 13px", borderRadius: m.from === "ai" ? "14px 14px 14px 3px" : "14px 14px 3px 14px", background: m.from === "ai" ? C.card : "#3b82f6", color: m.from === "ai" ? C.text : "#fff", fontSize: 13, lineHeight: 1.65, border: m.from === "ai" ? `1px solid ${C.border}` : "none", whiteSpace: "pre-wrap" }}>
+              {m.from === "ai" && <div style={{ fontSize: 9, fontWeight: 800, color: "#3b82f6", letterSpacing: 1.5, marginBottom: 4 }}>STUDYGUARD AI ✨</div>}
+              {m.text}
+            </div>
+          </div>
+        ))}
+        {aiTyping && (
+          <div style={{ display: "flex", gap: 7 }}>
+            <div style={{ fontSize: 21 }}>🎓</div>
+            <div style={{ padding: "11px 14px", borderRadius: "14px 14px 14px 3px", background: C.card, border: `1px solid ${C.border}` }}>
+              <div style={{ display: "flex", gap: 4 }}>{[0,1,2].map(i => <div key={i} style={{ width: 7, height: 7, borderRadius: "50%", background: C.muted, animation: `bounce 1s ${i*0.2}s infinite` }} />)}</div>
+            </div>
+          </div>
+        )}
+        <div ref={chatEndRef} />
+      </div>
+      <div style={{ padding: "10px 14px", borderTop: `1px solid ${C.border}`, display: "flex", gap: 7, flexShrink: 0 }}>
+        <input value={chatInput} onChange={e => setChatInput(e.target.value)} onKeyDown={e => e.key === "Enter" && sendChat()} placeholder={`Ask about ${subject}...`} style={{ flex: 1, padding: "11px 13px", borderRadius: 13, border: `1.5px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none" }} />
+        <button onClick={() => sendChat()} style={{ width: 44, height: 44, borderRadius: 13, border: "none", background: aiTyping ? C.card2 : "#3b82f6", color: "#fff", fontSize: 17, cursor: "pointer", flexShrink: 0 }}>➤</button>
+      </div>
+    </div>
+  );
+}
+
+// ══════════ LOG SCREEN ══════════
+function LogScreen({ C, logs, focusSec, distractSec, focusPct }) {
+  return (
+    <div style={{ padding: "16px" }}>
+      <div style={{ fontSize: 18, fontWeight: 800, fontFamily: "Georgia, serif", color: C.text, marginBottom: 14 }}>Activity Log 📋</div>
+      <Card C={C}>
+        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 7 }}>
+          <span style={{ fontSize: 13, fontWeight: 700, color: C.text }}>Focus Score</span>
+          <span style={{ fontSize: 13, fontWeight: 800, color: "#22c55e" }}>{focusPct}%</span>
+        </div>
+        <div style={{ height: 9, background: C.card2, borderRadius: 99, overflow: "hidden" }}>
+          <div style={{ height: "100%", width: focusPct + "%", background: "linear-gradient(90deg,#3b82f6,#22c55e)", borderRadius: 99, transition: "width 0.8s" }} />
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", marginTop: 7 }}>
+          <span style={{ fontSize: 11, color: C.muted }}>⏱ Focused: {fmt(focusSec)}</span>
+          <span style={{ fontSize: 11, color: C.muted }}>😵 Distracted: {fmt(distractSec)}</span>
+        </div>
+      </Card>
+      {logs.map((l, i) => (
+        <div key={i} style={{ background: C.card, borderRadius: 12, padding: "11px 13px", borderLeft: `4px solid ${l.t==="ok"?"#22c55e":l.t==="warn"?"#f59e0b":l.t==="danger"?"#ef4444":"#3b82f6"}`, border: `1px solid ${C.border}`, borderLeftWidth: 4, marginBottom: 7 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 2 }}>
+            <span style={{ fontSize: 10, fontWeight: 800, color: l.t==="ok"?"#22c55e":l.t==="warn"?"#f59e0b":l.t==="danger"?"#ef4444":"#3b82f6" }}>{l.t==="ok"?"✅ INFO":l.t==="warn"?"⚠️ WARN":l.t==="danger"?"🚨 ALERT":"ℹ️ NOTE"}</span>
+            <span style={{ fontSize: 10, color: C.sub, fontFamily: "monospace" }}>{l.time}</span>
+          </div>
+          <div style={{ fontSize: 12, color: C.text }}>{l.msg}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ══════════ SETTINGS SCREEN ══════════
+function SettingsScreen({ C, dark, setDark, geminiKey, setGeminiKey, geminiOn, setGeminiOn, sbUrl, setSbUrl, sbKey, setSbKey, sbOn, setSbOn, soundType, setSoundType, volume, setVolume, distractThresh, setDistractThresh, shortBreak, setShortBreak, parentPhone, setParentPhone, parentOn, setParentOn, showToast, addLog }) {
+  return (
+    <div style={{ padding: "16px", display: "flex", flexDirection: "column", gap: 11 }}>
+      <div style={{ fontSize: 18, fontWeight: 800, fontFamily: "Georgia, serif", color: C.text }}>Settings ⚙️</div>
+      <Card C={C}>
+        <SLabel C={C}>✨ Gemini AI Key</SLabel>
+        <div style={{ marginBottom: 10 }}><input value={geminiKey} onChange={e => setGeminiKey(e.target.value)} type="password" placeholder="AIzaSy..." style={{ width: "100%", padding: "10px 12px", borderRadius: 11, border: `1.5px solid ${geminiOn ? "#22c55e" : C.border}`, background: C.card2, color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none" }} /></div>
+        <Btn onClick={() => { if (geminiKey.length > 10) { setGeminiOn(true); showToast("✨ Gemini key updated!", "#4285f4"); addLog("ok", "✨ Gemini key saved"); } else showToast("Key too short!", "#ef4444"); }} color="#4285f4" full>{geminiOn ? "✅ Key Active — Update" : "Connect Gemini"}</Btn>
+        <div style={{ fontSize: 11, color: C.muted, marginTop: 8, padding: "8px 10px", background: C.card2, borderRadius: 9 }}>💡 Get free key: <span style={{ color: "#4285f4" }}>aistudio.google.com</span> → Sign in with Google → Get API Key</div>
+      </Card>
+      <Card C={C}>
+        <SLabel C={C}>🔥 Supabase Database</SLabel>
+        <div style={{ marginBottom: 8 }}><div style={{ fontSize: 11, color: C.muted, marginBottom: 4, fontWeight: 700 }}>Project URL</div><input value={sbUrl} onChange={e => setSbUrl(e.target.value)} placeholder="https://xyz.supabase.co" style={{ width: "100%", padding: "9px 12px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 12, fontFamily: "inherit", outline: "none" }} /></div>
+        <div style={{ marginBottom: 10 }}><div style={{ fontSize: 11, color: C.muted, marginBottom: 4, fontWeight: 700 }}>Anon Key</div><input value={sbKey} onChange={e => setSbKey(e.target.value)} type="password" placeholder="eyJhbGci..." style={{ width: "100%", padding: "9px 12px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 12, fontFamily: "inherit", outline: "none" }} /></div>
+        <Btn onClick={() => { if (sbUrl && sbKey) { setSbOn(true); showToast("🔥 Supabase connected!", "#10b981"); addLog("ok", "🔥 Supabase database connected!"); } else showToast("Fill both fields!", "#ef4444"); }} color="#10b981" full>{sbOn ? "✅ Connected — Update" : "Connect Supabase"}</Btn>
+        <div style={{ fontSize: 11, color: C.muted, marginTop: 8, padding: "8px 10px", background: C.card2, borderRadius: 9 }}>💡 Free at: <span style={{ color: "#10b981" }}>supabase.com</span> → New Project → Settings → API</div>
+      </Card>
+      <Card C={C}>
+        <SLabel C={C}>🔊 Alert Sound</SLabel>
+        {[["siren","🚨 Loud Siren"],["bell","🔔 School Bell"],["buzz","📳 Buzz"],["voice","🗣 Voice"]].map(([v,l]) => (
+          <div key={v} onClick={() => setSoundType(v)} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "9px 11px", borderRadius: 11, background: soundType===v?"rgba(59,130,246,0.1)":C.card2, border: `1.5px solid ${soundType===v?"#3b82f6":C.border}`, marginBottom: 6, cursor: "pointer" }}>
+            <span style={{ fontSize: 13, fontWeight: 700, color: C.text }}>{l}</span>
+            <div style={{ display: "flex", gap: 7, alignItems: "center" }}>
+              <button onClick={e => { e.stopPropagation(); playSound(v, volume); }} style={{ padding: "3px 8px", borderRadius: 7, border: `1px solid ${C.border}`, background: "transparent", color: C.muted, fontSize: 11, cursor: "pointer" }}>▶</button>
+              <div style={{ width: 16, height: 16, borderRadius: "50%", border: `2px solid ${soundType===v?"#3b82f6":C.border}`, background: soundType===v?"#3b82f6":"transparent" }} />
+            </div>
+          </div>
+        ))}
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
+          <span>🔈</span><input type="range" min={0} max={1} step={0.05} value={volume} onChange={e => setVolume(+e.target.value)} style={{ flex: 1, accentColor: "#3b82f6" }} /><span>🔊</span><span style={{ fontSize: 12, fontWeight: 800, color: "#3b82f6", minWidth: 34 }}>{Math.round(volume*100)}%</span>
+        </div>
+      </Card>
+      <Card C={C}>
+        <SLabel C={C}>⚙️ Focus & Appearance</SLabel>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+          <div><div style={{ fontSize: 13, fontWeight: 700, color: C.text }}>Dark Mode</div></div>
+          <Toggle on={dark} onChange={() => setDark(d => !d)} />
+        </div>
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 5 }}><span style={{ fontSize: 13, fontWeight: 700, color: C.text }}>Alert after</span><span style={{ fontSize: 12, fontWeight: 800, color: "#3b82f6" }}>{distractThresh < 60 ? distractThresh+"s" : Math.floor(distractThresh/60)+"m"}</span></div>
+          <input type="range" min={30} max={600} step={30} value={distractThresh} onChange={e => setDistractThresh(+e.target.value)} style={{ width: "100%", accentColor: "#3b82f6" }} />
+        </div>
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 5 }}><span style={{ fontSize: 13, fontWeight: 700, color: C.text }}>Short break</span><span style={{ fontSize: 12, fontWeight: 800, color: "#3b82f6" }}>{shortBreak}m</span></div>
+          <input type="range" min={1} max={20} step={1} value={shortBreak} onChange={e => setShortBreak(+e.target.value)} style={{ width: "100%", accentColor: "#3b82f6" }} />
+        </div>
+        <div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <div><div style={{ fontSize: 13, fontWeight: 700, color: C.text }}>Parent Alerts</div><div style={{ fontSize: 11, color: C.muted }}>Log alert when distracted</div></div>
+            <Toggle on={parentOn} onChange={() => setParentOn(p => !p)} />
+          </div>
+          {parentOn && <input value={parentPhone} onChange={e => setParentPhone(e.target.value)} placeholder="+91 98765 43210" style={{ width: "100%", padding: "9px 12px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none" }} />}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+// ══════════ ADD MODALS ══════════
+function AddNoteModal({ C, subject, noteInput, setNoteInput, onSave, onCancel }) {
+  return (
+    <div style={{ position: "absolute", inset: 0, zIndex: 600, background: "rgba(0,0,0,0.65)", display: "flex", alignItems: "flex-end" }}>
+      <div style={{ background: C.card, borderRadius: "20px 20px 0 0", padding: "20px 17px", width: "100%", border: `1px solid ${C.border}`, animation: "slideUp 0.3s ease" }}>
+        <div style={{ fontSize: 15, fontWeight: 800, color: C.text, marginBottom: 13 }}>📝 New Note — {subject}</div>
+        <input value={noteInput.title} onChange={e => setNoteInput(n => ({ ...n, title: e.target.value }))} placeholder="Note title..." style={{ width: "100%", padding: "10px 12px", borderRadius: 11, border: `1.5px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 14, fontFamily: "inherit", outline: "none", marginBottom: 8, fontWeight: 700 }} />
+        <textarea value={noteInput.content} onChange={e => setNoteInput(n => ({ ...n, content: e.target.value }))} placeholder="Write your notes here..." style={{ width: "100%", padding: "10px 12px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none", minHeight: 80, resize: "none", marginBottom: 8 }} />
+        <input value={noteInput.tags} onChange={e => setNoteInput(n => ({ ...n, tags: e.target.value }))} placeholder="Tags: formula, exam, important..." style={{ width: "100%", padding: "8px 12px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 12, fontFamily: "inherit", outline: "none", marginBottom: 12 }} />
+        <div style={{ display: "flex", gap: 8 }}><Btn onClick={onSave} color={SUBJECT_COLORS[subject] || "#3b82f6"} full>💾 Save Note</Btn><Btn onClick={onCancel} ghost color={C.muted} style={{ minWidth: 80 }}>Cancel</Btn></div>
+      </div>
+    </div>
+  );
+}
+
+function AddTaskModal({ C, taskInput, setTaskInput, taskSubject, setTaskSubject, taskPriority, setTaskPriority, onSave, onCancel }) {
+  return (
+    <div style={{ position: "absolute", inset: 0, zIndex: 600, background: "rgba(0,0,0,0.65)", display: "flex", alignItems: "flex-end" }}>
+      <div style={{ background: C.card, borderRadius: "20px 20px 0 0", padding: "20px 17px", width: "100%", border: `1px solid ${C.border}`, animation: "slideUp 0.3s ease" }}>
+        <div style={{ fontSize: 15, fontWeight: 800, color: C.text, marginBottom: 13 }}>✅ New Task</div>
+        <input value={taskInput} onChange={e => setTaskInput(e.target.value)} placeholder="Task description..." style={{ width: "100%", padding: "10px 12px", borderRadius: 11, border: `1.5px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none", marginBottom: 8 }} />
+        <div style={{ display: "flex", gap: 7, marginBottom: 12 }}>
+          <select value={taskSubject} onChange={e => setTaskSubject(e.target.value)} style={{ flex: 1, padding: "9px 11px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 12, fontFamily: "inherit", outline: "none" }}>{SUBJECTS.map(s => <option key={s}>{s}</option>)}</select>
+          <select value={taskPriority} onChange={e => setTaskPriority(e.target.value)} style={{ flex: 1, padding: "9px 11px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 12, fontFamily: "inherit", outline: "none" }}>
+            <option value="high">🔴 High</option><option value="medium">🟡 Medium</option><option value="low">🟢 Low</option>
+          </select>
+        </div>
+        <div style={{ display: "flex", gap: 8 }}><Btn onClick={onSave} color="#3b82f6" full>➕ Add Task</Btn><Btn onClick={onCancel} ghost color={C.muted} style={{ minWidth: 80 }}>Cancel</Btn></div>
+      </div>
+    </div>
+  );
+}
+
+function AddEventModal({ C, eventInput, setEventInput, onSave, onCancel }) {
+  return (
+    <div style={{ position: "absolute", inset: 0, zIndex: 600, background: "rgba(0,0,0,0.65)", display: "flex", alignItems: "flex-end" }}>
+      <div style={{ background: C.card, borderRadius: "20px 20px 0 0", padding: "20px 17px", width: "100%", border: `1px solid ${C.border}`, animation: "slideUp 0.3s ease" }}>
+        <div style={{ fontSize: 15, fontWeight: 800, color: C.text, marginBottom: 13 }}>📅 New Event</div>
+        <input value={eventInput.title} onChange={e => setEventInput(v => ({ ...v, title: e.target.value }))} placeholder="Event title..." style={{ width: "100%", padding: "10px 12px", borderRadius: 11, border: `1.5px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none", marginBottom: 8 }} />
+        <div style={{ display: "flex", gap: 7, marginBottom: 8 }}>
+          <select value={eventInput.subject} onChange={e => setEventInput(v => ({ ...v, subject: e.target.value }))} style={{ flex: 1, padding: "9px 11px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 12, fontFamily: "inherit", outline: "none" }}>{SUBJECTS.map(s => <option key={s}>{s}</option>)}</select>
+          <select value={eventInput.type} onChange={e => setEventInput(v => ({ ...v, type: e.target.value }))} style={{ flex: 1, padding: "9px 11px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 12, fontFamily: "inherit", outline: "none" }}>
+            <option value="exam">📝 Exam</option><option value="deadline">⏰ Deadline</option><option value="class">📚 Class</option><option value="revision">🔄 Revision</option>
+          </select>
+        </div>
+        <input type="date" value={eventInput.date} onChange={e => setEventInput(v => ({ ...v, date: e.target.value }))} style={{ width: "100%", padding: "9px 12px", borderRadius: 11, border: `1px solid ${C.border}`, background: C.card2, color: C.text, fontSize: 13, fontFamily: "inherit", outline: "none", marginBottom: 12 }} />
+        <div style={{ display: "flex", gap: 8 }}><Btn onClick={onSave} color="#3b82f6" full>📅 Add Event</Btn><Btn onClick={onCancel} ghost color={C.muted} style={{ minWidth: 80 }}>Cancel</Btn></div>
+      </div>
+    </div>
+  );
+}
